@@ -31,12 +31,43 @@ import java.util.concurrent.atomic.AtomicInteger;
 @CapacitorPlugin(name = "Whisper")
 public class WhisperPlugin extends Plugin {
     private final ExecutorService io = Executors.newCachedThreadPool();
-    private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    // Stack 32 MB: thread bawaan hanya ~1 MB, terlalu kecil untuk whisper.cpp pada sebagian perangkat.
+    private final ExecutorService worker = Executors.newSingleThreadExecutor(
+            r -> new Thread(null, r, "sublab-whisper", 32L * 1024 * 1024));
     private final ConcurrentHashMap<String, AtomicInteger> downloads = new ConcurrentHashMap<>();
     private volatile boolean running = false;
     private volatile boolean cancelRun = false;
 
     private Context ctx() { return getContext(); }
+
+    @Override
+    public void load() {
+        CrashReporter.init(getContext());
+    }
+
+    // ---------- laporan crash ----------
+
+    @PluginMethod
+    public void crashStatus(PluginCall call) { call.resolve(CrashReporter.status()); }
+
+    @PluginMethod
+    public void crashText(PluginCall call) {
+        JSObject r = new JSObject();
+        r.put("text", CrashReporter.allText());
+        call.resolve(r);
+    }
+
+    @PluginMethod
+    public void crashClear(PluginCall call) {
+        CrashReporter.clear();
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void crashSetEnabled(PluginCall call) {
+        CrashReporter.setEnabled(Boolean.TRUE.equals(call.getBoolean("enabled", true)));
+        call.resolve();
+    }
 
     private PowerManager.WakeLock lock(String tag) {
         try {
@@ -225,8 +256,12 @@ public class WhisperPlugin extends Plugin {
             try {
                 runTranscribe(call, file, spec, lang, o);
             } catch (Throwable t) {
+                java.io.StringWriter sw = new java.io.StringWriter();
+                t.printStackTrace(new java.io.PrintWriter(sw));
+                CrashReporter.logError("transcribe", sw.toString());
                 call.reject("Transkripsi gagal: " + t.getMessage(), "RUN");
             } finally {
+                CrashReporter.runEnd();
                 new File(file).delete();
                 unlock(wl);
                 running = false;
@@ -266,19 +301,33 @@ public class WhisperPlugin extends Plugin {
         final long offsetMs = o.optLong("offsetMs", 0), durationMs = o.optLong("durationMs", 0);
         emitProgress("load", 0, 0, 0);
 
+        CrashReporter.runBegin("model=" + spec.name + " modelFileMB=" + ModelStore.file(ctx(), spec).length() / ModelStore.MB
+                + "\nlang=" + lang + " threads=" + o.optInt("threads", 4) + " beam=" + o.optInt("beamSize", 5)
+                + " best=" + o.optInt("bestOf", 5) + " audioCtx=" + o.optInt("audioCtx", 0)
+                + " maxContext=" + o.optInt("maxContext", -1) + " dtw=" + o.optString("dtw", "")
+                + " vad=" + (o.optJSONObject("vad") != null && o.optJSONObject("vad").optBoolean("enabled", false))
+                + " offsetMs=" + offsetMs + " durationMs=" + durationMs + "\n");
+        CrashReporter.crumb("java: decode audio");
         float[] pcm = AudioDecoder.decode(file, offsetMs, durationMs, () -> cancelRun);
         if (cancelRun) { finish(call, 0); return; }
         if (pcm.length < AudioDecoder.TARGET_RATE / 10) { call.reject("Audio terlalu pendek atau kosong", "EMPTY"); return; }
         AudioDecoder.post(pcm, o.optBoolean("normalize", false), o.optBoolean("denoise", false));
         final double audioSec = pcm.length / (double) AudioDecoder.TARGET_RATE;
+        CrashReporter.runAppend("audioSec=" + Math.round(audioSec) + " pcmMB=" + pcm.length * 4L / ModelStore.MB);
 
         emitProgress("load", 0, 0, 0);
+        CrashReporter.crumb("java: nativeInit (memuat model)");
         String dtw = o.optString("dtw", "");
         long handle = WhisperEngine.nativeInit(b(ModelStore.file(ctx(), spec).getAbsolutePath()), b(dtw == null || "null".equals(dtw) ? "" : dtw));
         if (handle == 0) {
-            call.reject("Gagal memuat model. RAM mungkin kurang atau file rusak; coba model lebih kecil atau unduh ulang.", "LOAD");
+            String why = "";
+            try { why = WhisperEngine.nativeLastError(); } catch (Throwable ignored) {}
+            CrashReporter.logError("nativeInit", why == null || why.isEmpty() ? "nativeInit mengembalikan 0" : why);
+            call.reject("Gagal memuat model. " + (why == null || why.isEmpty()
+                    ? "RAM mungkin kurang atau file rusak; coba model lebih kecil atau unduh ulang." : why), "LOAD");
             return;
         }
+        CrashReporter.crumb("java: model termuat, menyiapkan parameter");
         try {
             JSONObject vad = o.optJSONObject("vad");
             boolean vadOn = vad != null && vad.optBoolean("enabled", false);
@@ -351,8 +400,11 @@ public class WhisperPlugin extends Plugin {
             };
 
             emitProgress("run", 0, 0, 0);
+            CrashReporter.crumb("java: memanggil nativeRun");
             int ret = cancelRun ? 0 : WhisperEngine.nativeRun(handle, pcm, iv, fv, sv, l);
+            CrashReporter.crumb("java: nativeRun selesai ret=" + ret);
             if (ret != 0 && !cancelRun && segCount[0] == 0) {
+                CrashReporter.logError("nativeRun", "whisper_full mengembalikan kode " + ret);
                 call.reject("whisper.cpp gagal (kode " + ret + ")", "RUN");
                 return;
             }

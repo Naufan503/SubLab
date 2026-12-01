@@ -21,6 +21,18 @@ final class WhisperEngine {
 
     static native String nativeInfo();
 
+    /** Pasang penangkap crash native; laporan ditulis ke file `path` (UTF-8). */
+    static native void nativeCrashInstall(byte[] path);
+
+    /** Catat fase terakhir (jejak) yang ikut dicetak di laporan crash native. */
+    static native void nativeCrumb(byte[] text);
+
+    /** Alasan kegagalan nativeInit terakhir (kosong bila tidak ada). */
+    static native String nativeLastError();
+
+    /** Ringkasan fitur CPU (FP16, dotprod) dan apakah build memakai FP16. */
+    static native String nativeCpuCaps();
+
     /**
      * iv: 0 threads,1 translate,2 beam,3 bestOf,4 maxContext,5 audioCtx,6 maxLen,7 splitOnWord,
      *     8 singleSegment,9 suppressNst,10 vadEnabled,11 vadMinSpeechMs,12 vadMinSilenceMs,13 vadPadMs
