@@ -20,9 +20,12 @@ set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
 set(GGML_LLAMAFILE OFF CACHE BOOL "" FORCE)
 set(GGML_CCACHE OFF CACHE BOOL "" FORCE)
 
-# Sama seperti contoh resmi whisper.android: aktifkan fp16 di arm64 untuk kecepatan.
-# Matikan dengan -DSUBLAB_ARM_FP16=OFF bila perlu mendukung CPU lama.
-option(SUBLAB_ARM_FP16 "Pakai -march=armv8.2-a+fp16 di arm64-v8a" ON)
+# FP16 (-march=armv8.2-a+fp16) HANYA aman di CPU yang punya instruksi FP16. Pada CPU tanpa FP16
+# (mis. berbasis Cortex-A53/A73) app mati dengan SIGILL begitu transkripsi dimulai. Contoh resmi
+# whisper.android memilih library lewat pengecekan /proc/cpuinfo saat runtime; di sini build tunggal,
+# jadi default dimatikan agar jalan di semua arm64. Aktifkan dengan -DSUBLAB_ARM_FP16=ON bila
+# hanya menarget perangkat modern (sedikit lebih cepat).
+option(SUBLAB_ARM_FP16 "Pakai -march=armv8.2-a+fp16 di arm64-v8a" OFF)
 if(ANDROID_ABI STREQUAL "arm64-v8a" AND SUBLAB_ARM_FP16)
     set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -march=armv8.2-a+fp16")
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -march=armv8.2-a+fp16")
@@ -51,7 +54,7 @@ unset(CMAKE_REQUIRED_INCLUDES)
 unset(CMAKE_REQUIRED_FLAGS)
 unset(CMAKE_TRY_COMPILE_TARGET_TYPE)
 
-add_library(sublab_whisper SHARED sublab_whisper.cpp)
+add_library(sublab_whisper SHARED sublab_whisper.cpp sublab_crash.cpp)
 target_include_directories(sublab_whisper PRIVATE ${WHISPER_DIR}/include ${WHISPER_DIR}/ggml/include)
 target_link_libraries(sublab_whisper PRIVATE whisper log android)
 if(SUBLAB_HAS_VAD)

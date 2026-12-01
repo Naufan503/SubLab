@@ -7,12 +7,42 @@
 #include <string>
 #include <vector>
 #include <cstring>
+#include <cstdio>
+#include <exception>
+#include <sys/auxv.h>
 #include "whisper.h"
+#include "sublab_crash.h"
 
 #define TAG "SubLabWhisper"
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 
 static std::atomic<bool> g_cancel{false};
+static std::string g_lastError;
+
+// Log whisper.cpp / ggml: diteruskan ke logcat dan disimpan di ring buffer crash reporter.
+static void whisperLogCb(enum ggml_log_level level, const char* text, void*) {
+    if (!text) return;
+    sublab::crashRingAppend(text, strlen(text));
+    __android_log_print(level == GGML_LOG_LEVEL_ERROR ? ANDROID_LOG_ERROR : ANDROID_LOG_INFO, "whisper", "%s", text);
+}
+
+#ifndef HWCAP_FPHP
+#define HWCAP_FPHP (1 << 9)
+#endif
+#ifndef HWCAP_ASIMDHP
+#define HWCAP_ASIMDHP (1 << 10)
+#endif
+#ifndef HWCAP_ASIMDDP
+#define HWCAP_ASIMDDP (1 << 20)
+#endif
+
+static bool cpuHasFp16() {
+#if defined(__aarch64__)
+    return (getauxval(AT_HWCAP) & HWCAP_ASIMDHP) != 0;
+#else
+    return true;
+#endif
+}
 
 struct CbCtx {
     JNIEnv* env;
@@ -45,15 +75,24 @@ static void onProgressCb(struct whisper_context*, struct whisper_state*, int pro
     CbCtx* c = static_cast<CbCtx*>(ud);
     if (progress == c->lastPct) return;
     c->lastPct = progress;
+    char cr[64];
+    snprintf(cr, sizeof(cr), "whisper_full: progres %d%%", progress);
+    sublab::crashCrumb(cr);
     c->env->CallVoidMethod(c->listener, c->onProgress, (jint)progress);
+    if (c->env->ExceptionCheck()) { c->env->ExceptionClear(); g_cancel.store(true); }
 }
 
-static void onSegmentCb(struct whisper_context* ctx, struct whisper_state*, int n_new, void* ud) {
-    CbCtx* c = static_cast<CbCtx*>(ud);
+static void onSegmentCbImpl(struct whisper_context* ctx, int n_new, CbCtx* c) {
     JNIEnv* env = c->env;
     const int n = whisper_full_n_segments(ctx);
     const whisper_token eot = whisper_token_eot(ctx);
+    // Perbaikan: referensi lokal ini dulu tidak pernah dihapus, sehingga setelah ~500 segmen
+    // ART menghentikan app ("local reference table overflow"). Sekarang dihapus di akhir.
     jclass byteArr = env->FindClass("[B");
+    if (!byteArr) { if (env->ExceptionCheck()) env->ExceptionClear(); return; }
+    char cr[64];
+    snprintf(cr, sizeof(cr), "whisper_full: segmen ke-%d", n);
+    sublab::crashCrumb(cr);
 
     for (int i = n - n_new; i < n; i++) {
         if (i < 0) continue;
@@ -109,6 +148,18 @@ static void onSegmentCb(struct whisper_context* ctx, struct whisper_state*, int 
         }
         env->CallVoidMethod(c->listener, c->onSegment, (jlong)s0, (jlong)s1, jt, ws, we, wt);
         env->PopLocalFrame(nullptr);
+        if (env->ExceptionCheck()) { env->ExceptionClear(); g_cancel.store(true); }
+    }
+    env->DeleteLocalRef(byteArr);
+}
+
+static void onSegmentCb(struct whisper_context* ctx, struct whisper_state*, int n_new, void* ud) {
+    // Exception C++ tidak boleh lolos ke frame C milik whisper.cpp/ggml.
+    try {
+        onSegmentCbImpl(ctx, n_new, static_cast<CbCtx*>(ud));
+    } catch (...) {
+        LOGE("exception C++ di onSegmentCb");
+        g_cancel.store(true);
     }
 }
 
@@ -117,6 +168,26 @@ extern "C" {
 JNIEXPORT jlong JNICALL
 Java_com_sublab_app_WhisperEngine_nativeInit(JNIEnv* env, jclass, jbyteArray jpath, jbyteArray jdtw) {
     std::string path = toStr(env, jpath), dtw = toStr(env, jdtw);
+    g_lastError.clear();
+    sublab::crashEnsureAltStack();
+    static bool logSet = false;
+    if (!logSet) { whisper_log_set(whisperLogCb, nullptr); logSet = true; }
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+    // Build ini memakai instruksi FP16. Tanpa dukungan CPU, proses akan mati (SIGILL) begitu
+    // perhitungan pertama dimulai. Hentikan lebih awal dengan pesan yang jelas.
+    if (!cpuHasFp16()) {
+        g_lastError = "CPU perangkat ini tidak mendukung instruksi FP16 (ASIMDHP), sedangkan build native ini memakainya. "
+                      "Bangun ulang dengan SUBLAB_ARM_FP16=OFF.";
+        sublab::crashCrumb("nativeInit: ditolak, CPU tanpa FP16");
+        LOGE("%s", g_lastError.c_str());
+        return 0;
+    }
+#endif
+    {
+        size_t sl = path.find_last_of('/');
+        std::string cr = "nativeInit: memuat model " + (sl == std::string::npos ? path : path.substr(sl + 1));
+        sublab::crashCrumb(cr.c_str());
+    }
     whisper_context_params cp = whisper_context_default_params();
     cp.use_gpu = false;
     cp.flash_attn = false;
@@ -130,7 +201,13 @@ Java_com_sublab_app_WhisperEngine_nativeInit(JNIEnv* env, jclass, jbyteArray jpa
         }
     }
     whisper_context* ctx = whisper_init_from_file_with_params(path.c_str(), cp);
-    if (!ctx) LOGE("gagal memuat model: %s", path.c_str());
+    if (!ctx) {
+        LOGE("gagal memuat model: %s", path.c_str());
+        g_lastError = "whisper_init_from_file_with_params mengembalikan null (RAM kurang, file rusak, atau format model tidak cocok)";
+        sublab::crashCrumb("nativeInit: gagal");
+    } else {
+        sublab::crashCrumb("nativeInit: model termuat");
+    }
     return reinterpret_cast<jlong>(ctx);
 }
 
@@ -142,6 +219,44 @@ Java_com_sublab_app_WhisperEngine_nativeFree(JNIEnv*, jclass, jlong handle) {
 JNIEXPORT void JNICALL
 Java_com_sublab_app_WhisperEngine_nativeCancel(JNIEnv*, jclass, jboolean v) {
     g_cancel.store(v == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
+Java_com_sublab_app_WhisperEngine_nativeCrashInstall(JNIEnv* env, jclass, jbyteArray jpath) {
+    std::string path = toStr(env, jpath);
+    sublab::crashInstall(path.c_str());
+    sublab::crashEnsureAltStack();
+}
+
+JNIEXPORT void JNICALL
+Java_com_sublab_app_WhisperEngine_nativeCrumb(JNIEnv* env, jclass, jbyteArray jtext) {
+    std::string t = toStr(env, jtext);
+    sublab::crashCrumb(t.c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_sublab_app_WhisperEngine_nativeLastError(JNIEnv* env, jclass) {
+    return env->NewStringUTF(g_lastError.c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_sublab_app_WhisperEngine_nativeCpuCaps(JNIEnv* env, jclass) {
+    char buf[320];
+#if defined(__aarch64__)
+    unsigned long hw = getauxval(AT_HWCAP);
+    snprintf(buf, sizeof(buf),
+             "hwcap=0x%lx fphp=%d asimdhp(fp16)=%d asimddp(dotprod)=%d | build_fp16=%d",
+             hw, (hw & HWCAP_FPHP) ? 1 : 0, (hw & HWCAP_ASIMDHP) ? 1 : 0, (hw & HWCAP_ASIMDDP) ? 1 : 0,
+#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
+             1
+#else
+             0
+#endif
+    );
+#else
+    snprintf(buf, sizeof(buf), "bukan arm64");
+#endif
+    return env->NewStringUTF(buf);
 }
 
 JNIEXPORT jstring JNICALL
@@ -231,10 +346,31 @@ Java_com_sublab_app_WhisperEngine_nativeRun(JNIEnv* env, jclass, jlong handle, j
     p.abort_callback_user_data = nullptr;
 
     g_cancel.store(false);
+    sublab::crashEnsureAltStack();
     jsize n = env->GetArrayLength(jpcm);
+    if (n <= 0) return -102;
     jfloat* pcm = env->GetFloatArrayElements(jpcm, nullptr);
-    int ret = whisper_full(ctx, p, pcm, (int)n);
+    if (!pcm) return -104;
+    {
+        char cr[160];
+        snprintf(cr, sizeof(cr), "nativeRun: whisper_full dimulai (sampel=%d thread=%d beam=%d best_of=%d audio_ctx=%d)",
+                 (int)n, p.n_threads, beam, bestOf, p.audio_ctx);
+        sublab::crashCrumb(cr);
+    }
+    int ret;
+    try {
+        ret = whisper_full(ctx, p, pcm, (int)n);
+    } catch (const std::exception& e) {
+        LOGE("exception di whisper_full: %s", e.what());
+        ret = -103;
+    } catch (...) {
+        LOGE("exception tak dikenal di whisper_full");
+        ret = -103;
+    }
     env->ReleaseFloatArrayElements(jpcm, pcm, JNI_ABORT);
+    char cr[64];
+    snprintf(cr, sizeof(cr), "nativeRun: whisper_full selesai ret=%d", ret);
+    sublab::crashCrumb(cr);
     return ret;
 }
 
